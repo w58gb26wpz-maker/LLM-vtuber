@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ino VRM Viewer</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #141720; color: #eef2f7; font-family: system-ui, sans-serif; overflow: hidden; }
+    #canvas { width: 100%; height: 100%; display: block; }
+    #panel {
+      position: fixed; left: 10px; right: 10px; bottom: 10px;
+      background: rgba(18, 22, 32, 0.88); backdrop-filter: blur(8px);
+      border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 10px;
+      display: grid; gap: 8px;
+    }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; }
+    input, textarea, select, button {
+      background: #23293a; color: #fff; border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 8px; padding: 7px 9px; font-size: 13px;
+    }
+    input, select { flex: 1 1 140px; }
+    textarea { width: 100%; min-height: 52px; resize: vertical; box-sizing: border-box; }
+    button { cursor: pointer; font-weight: 600; }
+    #log { font-size: 12px; color: #b8c4d9; max-height: 68px; overflow-y: auto; white-space: pre-wrap; }
+    details summary { cursor: pointer; font-size: 13px; color: #9ec5ff; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/",
+      "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.1.4/lib/three-vrm.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <div id="panel">
+    <div id="log">준비됨. 설정을 열고 VRM 파일과 API 키를 넣으세요.</div>
+    <div class="row">
+      <input id="msg" placeholder="Ino에게 말 걸기..." />
+      <button id="send">전송</button>
+      <button id="mic">음성</button>
+    </div>
+    <details>
+      <summary>설정 (VRM / LLM / TTS)</summary>
+      <div style="display:grid;gap:6px;margin-top:8px;">
+        <div class="row">
+          <input id="vrmFile" type="file" accept=".vrm" />
+          <select id="provider">
+            <option value="openrouter">OpenRouter (:free)</option>
+            <option value="gemini">Gemini (OpenAI 호환)</option>
+          </select>
+        </div>
+        <div class="row">
+          <input id="apiKey" type="password" placeholder="LLM API Key" />
+          <input id="model" placeholder="예: google/gemini-2.0-flash-exp:free 또는 gemini-2.5-flash" />
+        </div>
+        <div class="row">
+          <select id="ttsMode">
+            <option value="browser">TTS: 브라우저 기본</option>
+            <option value="proxy">TTS: Fish Audio 프록시 URL</option>
+          </select>
+          <input id="ttsProxy" placeholder="https://your-worker.workers.dev/tts" />
+          <input id="voiceId" placeholder="Fish reference_id (선택)" />
+        </div>
+        <textarea id="sysPrompt">당신은 Ino입니다. 짧고 자연스러운 한국어로만 답하세요.</textarea>
+        <button id="saveCfg">설정 저장</button>
+      </div>
+    </details>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+    const canvas = document.getElementById('canvas');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); // Z플립3 발열 억제
+    renderer.setSize(innerWidth, innerHeight);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(28, innerWidth / innerHeight, 0.1, 20);
+    camera.position.set(0, 1.38, 1.35);
+
+    const light = new THREE.DirectionalLight(0xffffff, 1.8);
+    light.position.set(1, 2, 2);
+    scene.add(light, new THREE.AmbientLight(0xffffff, 0.7));
+
+    let vrm = null;
+    let mouthLevel = 0;
+    let audioCtx = null, analyser = null, freqData = null;
+
+    const loader = new GLTFLoader();
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+
+    const logEl = document.getElementById('log');
+    const log = (t) => { logEl.textContent = t; };
+
+    document.getElementById('vrmFile').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      const gltf = await loader.loadAsync(url);
+      URL.revokeObjectURL(url);
+      if (vrm) scene.remove(vrm.scene);
+      vrm = gltf.userData.vrm;
+      VRMUtils.rotateVRM0(vrm);
+      scene.add(vrm.scene);
+      log(`VRM 로드 완료: ${file.name}`);
+    });
+
+    const cfgIds = ['provider','apiKey','model','ttsMode','ttsProxy','voiceId','sysPrompt'];
+    const loadCfg = () => {
+      const saved = JSON.parse(localStorage.getItem('ino_cfg') || '{}');
+      for (const id of cfgIds) if (saved[id] !== undefined) document.getElementById(id).value = saved[id];
+    };
+    document.getElementById('saveCfg').onclick = () => {
+      const saved = Object.fromEntries(cfgIds.map(id => [id, document.getElementById(id).value]));
+      localStorage.setItem('ino_cfg', JSON.stringify(saved));
+      log('설정 저장됨.');
+    };
+    loadCfg();
+
+    const history = [];
+    async function askLLM(text) {
+      const provider = document.getElementById('provider').value;
+      const apiKey = document.getElementById('apiKey').value.trim();
+      const model = document.getElementById('model').value.trim();
+      const sysPrompt = document.getElementById('sysPrompt').value;
+      const url = provider === 'openrouter'
+        ? 'https://openrouter.ai/api/v1/chat/completions'
+        : 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+
+      history.push({ role: 'user', content: text });
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+        body: JSON.stringify({ model, messages: [{ role: 'system', content: sysPrompt }, ...history.slice(-8)] })
+      });
+      const data = await res.json();
+      const reply = data?.choices?.[0]?.message?.content || '응답을 받지 못했어요.';
+      history.push({ role: 'assistant', content: reply });
+      return reply;
+    }
+
+    async function speak(text) {
+      const mode = document.getElementById('ttsMode').value;
+      const proxy = document.getElementById('ttsProxy').value.trim();
+      const voiceId = document.getElementById('voiceId').value.trim();
+
+      if (mode === 'proxy' && proxy) {
+        const res = await fetch(proxy, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, reference_id: voiceId })
+        });
+        const blob = await res.blob();
+        const audio = new Audio(URL.createObjectURL(blob));
+        audioCtx = audioCtx || new AudioContext();
+        const src = audioCtx.createMediaElementSource(audio);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        freqData = new Uint8Array(analyser.frequencyBinCount);
+        src.connect(analyser);
+        analyser.connect(audioCtx.destination);
+        audio.onended = () => { mouthLevel = 0; };
+        await audio.play();
+        return;
+      }
+
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'ko-KR';
+      u.onstart = () => { mouthLevel = 0.65; };
+      u.onend = () => { mouthLevel = 0; };
+      speechSynthesis.speak(u);
+    }
+
+    async function sendMsg() {
+      const input = document.getElementById('msg');
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      log(`나: ${text}\n생각 중...`);
+      const reply = await askLLM(text);
+      log(`Ino: ${reply}`);
+      await speak(reply);
+    }
+    document.getElementById('send').onclick = sendMsg;
+    document.getElementById('msg').addEventListener('keydown', (e) => e.key === 'Enter' && sendMsg());
+
+    document.getElementById('mic').onclick = () => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) return log('이 브라우저는 음성 인식을 지원하지 않습니다.');
+      const rec = new SR();
+      rec.lang = 'ko-KR';
+      rec.onresult = (e) => {
+        document.getElementById('msg').value = e.results[0][0].transcript;
+        sendMsg();
+      };
+      rec.start();
+      log('듣는 중...');
+    };
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = clock.getDelta();
+      const t = clock.elapsedTime;
+
+      if (analyser && freqData) {
+        analyser.getByteFrequencyData(freqData);
+        const avg = freqData.reduce((a, b) => a + b, 0) / freqData.length;
+        mouthLevel = Math.min(1, avg / 75);
+      }
+
+      if (vrm) {
+        const head = vrm.humanoid?.getNormalizedBoneNode('head');
+        if (head) head.rotation.y = Math.sin(t * 1.1) * 0.08;
+        vrm.expressionManager?.setValue('aa', mouthLevel);
+        vrm.update(dt);
+      }
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+  </script>
+</body>
+</html>
